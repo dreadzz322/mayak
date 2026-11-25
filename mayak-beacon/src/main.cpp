@@ -295,6 +295,9 @@ static void onState() {
 
 static void onAir() {
   uint32_t since = server.hasArg("since") ? strtoul(server.arg("since").c_str(), nullptr, 10) : 0;
+  // Телефон помнит номер больше, чем есть у маяка, — значит, маяк перезагрузился
+  // и считает сообщения заново. Отдаём всю ленту, иначе эфир на телефоне замолчит.
+  if (since >= airNext) since = 0;
   uint32_t first = airNext > AIR_SIZE ? airNext - AIR_SIZE : 1;
   if (since + 1 > first) first = since + 1;
   String j = "[";
@@ -391,7 +394,9 @@ void setup() {
 
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-  WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 8);   // канал 1, SSID виден, до 8 клиентов
+  // Канал 1, SSID виден, до 10 клиентов (больше ESP32 не умеет).
+  // Одно место занимает смотритель, ещё одно — телефон судьи.
+  WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 10);
 
   server.on("/", HTTP_GET, []() { server.send_P(200, "text/html; charset=utf-8", PAGE_HTML); });
   server.on("/cmd", HTTP_POST, onCmd);
