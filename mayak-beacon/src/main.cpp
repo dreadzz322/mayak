@@ -147,6 +147,17 @@ static void beep(int freq, int ms) {
   tone(PIN_BUZZER, freq, ms);
 }
 
+// Писк по запросу с телефона откладывается до loop(): если включить зуммер прямо
+// во время обработки запроса, строка в Serial, напечатанная следом, иногда
+// приходит мусором (байты 0xff). В loop() пищим, когда всё уже напечатано.
+static int pendingBeepFreq = 0;
+static int pendingBeepMs = 0;
+
+static void requestBeep(int freq, int ms) {
+  pendingBeepFreq = freq;
+  pendingBeepMs = ms;
+}
+
 static void addAir(const String &from, const String &msg, const String &reply) {
   AirMsg &a = air[airNext % AIR_SIZE];
   a.id = airNext++;
@@ -230,7 +241,7 @@ static String handleCommand(const String &raw, const String &from) {
     if (t == WHITE) {
       owner = -1;
       showOwner();
-      beep(800, 300);
+      requestBeep(800, 300);
       return "OK beacon is free (white)";
     }
     if (t == owner) return "OK beacon is already yours";
@@ -240,7 +251,7 @@ static String handleCommand(const String &raw, const String &from) {
     owner = t;
     lockUntil = millis() + HOLD_LOCK_MS;
     showOwner();
-    beep(2000, 150);
+    requestBeep(2000, 150);
     Serial.printf(">>> Маяк захватила команда %s\n", teams[t].name);
     return "OK beacon captured by " + String(teams[t].name);
   }
@@ -416,6 +427,14 @@ void setup() {
 
 void loop() {
   server.handleClient();
+
+  // Отложенный писк: ответ телефону и строки в Serial к этому моменту уже отправлены.
+  // Даём UART дописать хвост строки, и только потом трогаем зуммер.
+  if (pendingBeepFreq) {
+    Serial.flush();
+    beep(pendingBeepFreq, pendingBeepMs);
+    pendingBeepFreq = 0;
+  }
 
   // Очки: одно за каждую секунду владения во время раунда
   while (millis() - lastTick >= 1000) {
