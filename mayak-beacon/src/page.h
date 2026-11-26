@@ -56,6 +56,12 @@ small{color:#64748b}
 <div class="row"><button id="b-key">Захват по ключу</button></div>
 <div class="reply" id="r-key"></div></section>
 
+<section><h2>Перебор PIN (раунд 4)</h2>
+<div class="row"><input type="text" id="b-from" value="0" inputmode="numeric" autocomplete="off"><input type="text" id="b-to" value="999" inputmode="numeric" autocomplete="off"></div>
+<small>Диапазон «от» и «до», от 0 до 999. Договоритесь в команде, кто какую часть берёт.</small>
+<div class="row"><button id="b-brute">Начать перебор</button></div>
+<div class="reply" id="r-brute"></div></section>
+
 <section><h2>Любая команда вручную</h2>
 <input type="text" id="raw" placeholder="например: CAPTURE red 4821" autocomplete="off" autocapitalize="off">
 <div class="row"><button id="b-raw">Отправить</button></div>
@@ -100,7 +106,7 @@ document.querySelectorAll('input[name=t]').forEach(r=>r.onchange=()=>{try{localS
 async function send(line){
  const r=await fetch('/cmd',{method:'POST',headers:{'Content-Type':'text/plain'},body:line});
  return r.text();}
-function show(el,text){el.textContent=text;el.className='reply '+(/^OK/.test(text)?'ok':(/^(DENIED|ERR|LOCKED)/.test(text)?'bad':''));}
+function show(el,text){el.textContent=text;el.className='reply '+(/^OK/.test(text)?'ok':(/^(DENIED|ERR|LOCKED|BLOCKED)/.test(text)?'bad':''));}
 function need(el){const t=team();if(!t)show(el,'Сначала выберите команду');return t;}
 $('b-pw').onclick=async()=>{const el=$('r-pw'),t=need(el);if(!t)return;
  const v=$('pw').value.trim();if(!v)return show(el,'Введите пароль');
@@ -114,6 +120,38 @@ $('b-key').onclick=async()=>{const el=$('r-key'),t=need(el);if(!t)return;
   const sig=hex(hmac(k,n.trim())).slice(0,8);
   show(el,n+'  →  подпись '+sig+'  →  '+await send('CAPTURE '+t+' '+sig));
  }catch(e){show(el,'Нет связи с маяком');}};
+
+// ---------- Перебор PIN (раунд 4) ----------
+// Шлём не больше 4 запросов в секунду: лимит маяка 5, больше — флуд.
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let brute=null;
+function bruteStop(msg){if(brute)brute.stop=true;brute=null;$('b-brute').textContent='Начать перебор';if(msg)show($('r-brute'),msg);}
+$('b-brute').onclick=async()=>{
+ const el=$('r-brute');
+ if(brute)return bruteStop('Остановлено');
+ const t=need(el);if(!t)return;
+ const a=parseInt($('b-from').value,10),b=parseInt($('b-to').value,10);
+ if(!(a>=0&&b<=999&&a<=b))return show(el,'Диапазон: от 0 до 999, «от» не больше «до»');
+ const job={stop:false};brute=job;$('b-brute').textContent='Стоп';
+ let tries=0;
+ for(let p=a;p<=b&&!job.stop;){
+  const pin=String(p).padStart(3,'0');
+  let r;
+  try{r=await send('CAPTURE '+t+' '+pin);}catch(e){r='Нет связи с маяком';}
+  if(job.stop)return;
+  if(/^OK/.test(r))return bruteStop('PIN найден: '+pin+'  →  '+r);
+  if(/^LOCKED/.test(r))return bruteStop('PIN подошёл: '+pin+', но маяк удержан ('+r+'). Попробуйте позже');
+  if(/^ERR too many/.test(r)){show(el,'Слишком часто, жду...');await sleep(1500);continue;}
+  if(/^BLOCKED/.test(r)){const m=r.match(/\d+/);show(el,'Блокировка '+(m?m[0]:5)+' с, жду...');await sleep(((m?+m[0]:5)+0.3)*1000);continue;}
+  if(/^DENIED/.test(r)){
+   tries++;p++;
+   show(el,'Перебираю '+pin+' ('+tries+' из '+(b-a+1)+')');
+   const m=r.match(/BLOCKED (\d+)/);
+   await sleep(m?(+m[1]+0.3)*1000:250);continue;}
+  return bruteStop(r);
+ }
+ if(brute===job)bruteStop('Диапазон пройден, PIN не найден (проверено '+tries+')');
+};
 
 // ---------- Состояние и эфир ----------
 let last=0;

@@ -4,6 +4,7 @@
 //   раунд 1: CAPTURE white <пароль>
 //   раунд 2: CAPTURE white <hex(пароль XOR ключ)>
 //   раунд 3: HELLO white -> NONCE white <n> -> CAPTURE white <HMAC>
+//   раунд 4: молчит (маяк сам становится ничьим)
 // Номер раунда смотритель узнаёт сам из http://192.168.4.1/state.
 //
 // Serial (115200): NOW — освободить маяк сейчас, PASS <пароль> — если судья
@@ -84,6 +85,11 @@ static void freeBeacon() {
   int r = currentRound();
   if (r == 0) {
     Serial.println("Игра не идёт — смотритель отдыхает");
+    return;
+  }
+  if (r >= 4) {
+    // В раунде 4 PIN смотрителю неизвестен: маяк освобождается сам
+    Serial.printf("Раунд %d: смотритель молчит\n", r);
     return;
   }
   digitalWrite(PIN_LED, HIGH);

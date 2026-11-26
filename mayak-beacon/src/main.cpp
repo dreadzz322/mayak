@@ -11,8 +11,12 @@
 //   2 — CAPTURE <команда> <hex(пароль XOR ключ)> («шифрование» XOR)
 //   3 — HELLO <команда> -> NONCE <команда> <8 hex>,
 //       CAPTURE <команда> <первые 4 байта HMAC-SHA256("NONCE <команда> <nonce>", ключ команды)>
+//   4 — CAPTURE <команда> <PIN из 3 цифр>: PIN случайный, смотритель молчит, PIN нужно
+//       перебирать. После 10 ошибок подряд команда блокируется на 5 с. После каждого
+//       захвата PIN меняется, а маяк сам становится ничьим через 60 с.
 //
-// Судья (Serial Monitor, 115200): ROUND 1|2|3, STOP, SCORE, RESET, PASS <пароль>, LOG, HELP.
+// Судья (Serial Monitor, 115200): ROUND 1|2|3|4, STOP, SCORE, RESET, PASS <пароль>,
+// PIN <3 цифры>, LOG, HELP.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -37,6 +41,11 @@ static const uint32_t NONCE_TTL_MS = 3000;  // сколько живёт одн�
 static const uint32_t HOLD_LOCK_MS = 20000; // после захвата 20 с другие команды не могут отбить маяк
 static const int RATE_LIMIT_PER_SEC = 5;    // больше запросов в секунду с одного телефона — флуд
 
+// Раунд 4 (перебор PIN)
+static const uint8_t ATTEMPTS_BEFORE_BLOCK = 10;   // столько ошибок подряд — и команда блокируется
+static const uint32_t ATTEMPT_BLOCK_MS = 5000;     // на сколько секунд
+static const uint32_t ROUND4_FREE_MS = 60000;      // через сколько после захвата маяк сам становится ничьим
+
 struct Team {
   const char *name;
   const char *key;   // ключ раунда 3 (на карточке команды)
@@ -60,6 +69,12 @@ static int owner = -1;             // индекс команды-владель
 static uint32_t lockUntil = 0;     // до какого момента маяк нельзя отбить
 static uint32_t score[PLAYERS] = {0, 0, 0};
 static uint32_t lastTick = 0;
+
+// Раунд 4: секретный PIN, счётчики ошибок и блокировки по командам (red, green, blue)
+static String secretPin = "000";
+static uint8_t pinWrong[PLAYERS];
+static uint32_t pinBlockUntil[PLAYERS];
+static uint32_t ownedSince = 0;    // когда маяк захватили в последний раз
 
 static bool nonceLive[NTEAMS];
 static uint32_t nonceVal[NTEAMS];
@@ -137,6 +152,19 @@ static String jsonEscape(const String &s) {
 
 static void burnNonces() {
   for (int i = 0; i < NTEAMS; i++) nonceLive[i] = false;
+}
+
+// Новый случайный PIN из трёх цифр. Судья видит его в Serial.
+static void newPin() {
+  char b[4];
+  snprintf(b, sizeof(b), "%03u", (unsigned)(esp_random() % 1000));
+  secretPin = b;
+  Serial.printf("    (для судьи) PIN раунда 4: %s\n", secretPin.c_str());
+}
+
+static void resetPinState() {
+  memset(pinWrong, 0, sizeof(pinWrong));
+  memset(pinBlockUntil, 0, sizeof(pinBlockUntil));
 }
 
 static void showOwner() {
@@ -223,6 +251,11 @@ static String handleCommand(const String &raw, const String &from) {
     String proof = parts[2];
     proof.trim();
 
+    // Раунд 4: заблокированная команда вообще не проверяется
+    if (gameRound == 4 && t < PLAYERS && (int32_t)(pinBlockUntil[t] - millis()) > 0) {
+      return "BLOCKED " + String((pinBlockUntil[t] - millis() + 999) / 1000) + " s";
+    }
+
     bool ok = false;
     if (gameRound == 1) {
       ok = (proof == capturePass);
@@ -234,6 +267,17 @@ static String handleCommand(const String &raw, const String &from) {
       if (millis() - nonceAt[t] > NONCE_TTL_MS) return "ERR NONCE expired";
       String expected = hmac4(teams[t].key, "NONCE " + String(teams[t].name) + " " + nonceHex(nonceVal[t]));
       ok = proof.equalsIgnoreCase(expected);
+    } else if (gameRound == 4) {
+      ok = (proof == secretPin);
+      if (t < PLAYERS) {
+        if (ok) {
+          pinWrong[t] = 0;
+        } else if (++pinWrong[t] >= ATTEMPTS_BEFORE_BLOCK) {
+          pinWrong[t] = 0;
+          pinBlockUntil[t] = millis() + ATTEMPT_BLOCK_MS;
+          return "DENIED BLOCKED " + String(ATTEMPT_BLOCK_MS / 1000) + " s";
+        }
+      }
     }
 
     if (!ok) return "DENIED";
@@ -250,9 +294,12 @@ static String handleCommand(const String &raw, const String &from) {
     }
     owner = t;
     lockUntil = millis() + HOLD_LOCK_MS;
+    ownedSince = millis();
     showOwner();
     requestBeep(2000, 150);
     Serial.printf(">>> Маяк захватила команда %s\n", teams[t].name);
+    // Раунд 4: правильный PIN теперь виден в «Эфире», поэтому меняем его
+    if (gameRound == 4) newPin();
     return "OK beacon captured by " + String(teams[t].name);
   }
 
@@ -327,7 +374,7 @@ static void onAir() {
 
 // ===================== Судья (Serial) =====================
 static void judgeHelp() {
-  Serial.println("Команды судьи: ROUND 1 | ROUND 2 | ROUND 3 | STOP | SCORE | RESET | PASS <пароль> | LOG | HELP");
+  Serial.println("Команды судьи: ROUND 1..4 | STOP | SCORE | RESET | PASS <пароль> | PIN <3 цифры> | LOG | HELP");
 }
 
 static void judgeCommand(String line) {
@@ -338,7 +385,7 @@ static void judgeCommand(String line) {
 
   if (up.startsWith("ROUND")) {
     int r = up.substring(5).toInt();
-    if (r < 1 || r > 3) { Serial.println("Нужно: ROUND 1, ROUND 2 или ROUND 3"); return; }
+    if (r < 1 || r > 4) { Serial.println("Нужно: ROUND 1, ROUND 2, ROUND 3 или ROUND 4"); return; }
     gameRound = r;
     active = true;
     owner = -1;
@@ -349,6 +396,10 @@ static void judgeCommand(String line) {
     addAir("judge", "ROUND " + String(r), "started");
     Serial.printf("=== РАУНД %d начался. Маяк ничей. ===\n", r);
     if (r == 2) Serial.printf("    (для судьи) шифротекст смотрителя: %s\n", xorHex(capturePass).c_str());
+    if (r == 4) {
+      resetPinState();
+      newPin();
+    }
   } else if (up == "STOP") {
     active = false;
     burnNonces();
@@ -365,6 +416,7 @@ static void judgeCommand(String line) {
     burnNonces();
     for (int i = 0; i < PLAYERS; i++) score[i] = 0;
     memset(floodCount, 0, sizeof(floodCount));
+    resetPinState();
     showOwner();
     addAir("judge", "RESET", "scores cleared");
     Serial.println("=== Сброс: очки обнулены, маяк ничей ===");
@@ -375,6 +427,14 @@ static void judgeCommand(String line) {
     capturePass = p;
     Serial.printf("Новый пароль: %s  (XOR-шифротекст: %s)\n", p.c_str(), xorHex(p).c_str());
     Serial.println("Не забудьте ввести этот же PASS в Serial смотрителя!");
+  } else if (up.startsWith("PIN ")) {
+    String p = line.substring(4);
+    p.trim();
+    bool digits = (p.length() == 3);
+    for (size_t i = 0; digits && i < p.length(); i++) if (p[i] < '0' || p[i] > '9') digits = false;
+    if (!digits) { Serial.println("PIN: ровно 3 цифры, например PIN 417"); return; }
+    secretPin = p;
+    Serial.printf("PIN раунда 4 теперь: %s\n", secretPin.c_str());
   } else if (up == "LOG") {
     uint32_t first = airNext > AIR_SIZE ? airNext - AIR_SIZE : 1;
     for (uint32_t id = first; id < airNext; id++) {
@@ -440,6 +500,15 @@ void loop() {
   while (millis() - lastTick >= 1000) {
     lastTick += 1000;
     if (active && owner >= 0 && owner < PLAYERS) score[owner]++;
+  }
+
+  // Раунд 4: смотрителя нет, поэтому маяк сам становится ничьим через минуту после захвата
+  if (active && gameRound == 4 && owner >= 0 && millis() - ownedSince >= ROUND4_FREE_MS) {
+    owner = -1;
+    showOwner();
+    requestBeep(800, 300);
+    addAir("beacon", "FREE", "beacon is free (timeout)");
+    Serial.println("Маяк освободился сам: прошла минута после захвата");
   }
 
   static String judgeLine;
